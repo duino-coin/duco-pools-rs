@@ -127,7 +127,11 @@ pub async fn handle_connection(conn: &mut Connection) -> Result<(), anyhow::Erro
 
 pub fn handle_close(conn: &mut Connection) {
     debug!("{} Handling close", conn.id);
-    mining::mining::MINER_STATS.remove(&conn.id);
+    // a pending reward keeps the entry, so it still gets synced (sync::acknowledge_uploaded_work drops it)
+    mining::mining::MINER_STATS.remove_if_mut(&conn.id, |_, stat| {
+        stat.disconnected = true;
+        stat.reward == 0.0
+    });
 
     USR_WORKERS_ALLOC.remove_if_mut(&conn.miner_stat.username, |_, alloc| {
         alloc.release(

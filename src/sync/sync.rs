@@ -1,4 +1,8 @@
 use crate::cfg::config::PoolConfig;
+#[cfg(any(all(not(feature = "dummy_sync"), not(debug_assertions)), test))]
+use crate::data::data::ConnId;
+#[cfg(any(all(not(feature = "dummy_sync"), not(debug_assertions)), test))]
+use crate::mining::stats::MinerStatSlim;
 use crate::mining::{mining, stats};
 use crate::{BANS, CONFIG, CONNECTIONS, CURVE_VALUES};
 use anyhow::bail;
@@ -9,6 +13,8 @@ use log::warn;
 use log::{debug, error, info};
 use reqwest::multipart;
 use serde::{Deserialize, Serialize, Serializer};
+#[cfg(any(feature = "dummy_sync", not(debug_assertions), test))]
+use std::cell::RefCell;
 #[cfg(all(not(feature = "dummy_sync"), not(debug_assertions)))]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -104,7 +110,9 @@ impl Serialize for RewardSnapshot {
 #[cfg(any(all(not(feature = "dummy_sync"), not(debug_assertions)), test))]
 fn acknowledge_uploaded_work(
     rewards: &RewardSnapshot,
+    miner_rewards: &[(ConnId, f32)],
     balances: &DashMap<CompactString, f32>,
+    miners: &DashMap<ConnId, MinerStatSlim>,
     pending_shares: &AtomicU64,
     block_increase: u64,
 ) {
@@ -112,6 +120,13 @@ fn acknowledge_uploaded_work(
         balances.remove_if_mut(key, |_, pending| {
             *pending -= *uploaded;
             *pending == 0.0
+        });
+    }
+    for (id, uploaded) in miner_rewards {
+        // a closed connection's entry only stayed for its pending reward
+        miners.remove_if_mut(id, |_, stat| {
+            stat.reward -= *uploaded;
+            stat.disconnected && stat.reward == 0.0
         });
     }
     pending_shares.fetch_sub(block_increase, Relaxed);
@@ -473,17 +488,28 @@ pub async fn sync(sys: &mut System, last_ip: &str) -> Result<String, anyhow::Err
     let worker_path =
         Path::new(&config.base_sync_folder).join(format!("workers_{}.json", config.pool_name));
 
-    // we inject the pool_name AND the algorithm, because they're the same for every miner
-    let workers_ctx = stats::StatsWithContext {
-        stats: &mining::MINER_STATS,
-        pool_name: &config.pool_name,
-    };
     // pre-sized from the previous sync plus some headroom, usually no reallocations
     static LAST_WORKERS_JSON_LEN: AtomicUsize = AtomicUsize::new(0);
     let last_len = LAST_WORKERS_JSON_LEN.load(Relaxed);
+
+    let uploaded_miner_rewards = RefCell::new(Vec::new());
     let mut worker_content = Vec::with_capacity(last_len + last_len / 8);
-    serde_json::to_writer(&mut worker_content, &workers_ctx)?;
+    // we inject the pool_name AND the algorithm, because they're the same for every miner;
+    // a temporary, the &RefCell isn't Send and mustn't be held across the awaits below
+    serde_json::to_writer(
+        &mut worker_content,
+        &stats::StatsWithContext {
+            stats: &mining::MINER_STATS,
+            pool_name: &config.pool_name,
+            uploaded_rewards: &uploaded_miner_rewards,
+        },
+    )?;
     LAST_WORKERS_JSON_LEN.store(worker_content.len(), Relaxed);
+    // right after the workers and before any await, so the gap to rw stays small; a share
+    // committed in between is in these rewards already and only in the next sync's rw
+    // TODO: sum rw per username in the workers pass and upload that as the rewards, then both
+    //  match exactly without a lock (BALANCES_TO_UPDATE only kept for load_pending_rewards)
+    let rewards_snapshot = RewardSnapshot::capture(&mining::BALANCES_TO_UPDATE);
 
     let worker_content = write_file(worker_path.clone(), worker_content).await?;
 
@@ -503,7 +529,6 @@ pub async fn sync(sys: &mut System, last_ip: &str) -> Result<String, anyhow::Err
         connections,
     };
 
-    let rewards_snapshot = RewardSnapshot::capture(&mining::BALANCES_TO_UPDATE);
     let mut rewards_content = Vec::with_capacity(rewards_snapshot.min_json_len());
     serde_json::to_writer(&mut rewards_content, &rewards_snapshot)?;
 
@@ -544,7 +569,9 @@ pub async fn sync(sys: &mut System, last_ip: &str) -> Result<String, anyhow::Err
                 if accepted {
                     acknowledge_uploaded_work(
                         &rewards_snapshot,
+                        &uploaded_miner_rewards.borrow(),
                         &mining::BALANCES_TO_UPDATE,
+                        &mining::MINER_STATS,
                         &mining::GLOBAL_SHARES_INCREASE,
                         block_increase,
                     );
@@ -620,18 +647,66 @@ mod tests {
         balances.insert(CompactString::from("bob"), 3.0);
         pending_shares.fetch_add(3, Relaxed);
 
-        acknowledge_uploaded_work(&snapshot, &balances, &pending_shares, uploaded_shares);
+        let miner = |reward, disconnected| MinerStatSlim {
+            reward,
+            disconnected,
+            ..Default::default()
+        };
+        let miners = DashMap::new();
+        miners.insert(ConnId(0), miner(1.0, false));
+        miners.insert(ConnId(1), miner(0.0, false));
+        miners.insert(ConnId(2), miner(2.0, true));
+        let uploaded_miner_rewards = RefCell::new(Vec::new());
+        let workers = stats::StatsWithContext {
+            stats: &miners,
+            pool_name: "pool",
+            uploaded_rewards: &uploaded_miner_rewards,
+        };
+        serde_json::to_vec(&workers).unwrap();
+
+        miners.get_mut(&ConnId(0)).unwrap().reward += 0.5;
+        // closed with a reward that wasn't uploaded yet
+        miners.insert(ConnId(3), miner(3.0, true));
+
+        acknowledge_uploaded_work(
+            &snapshot,
+            &uploaded_miner_rewards.borrow(),
+            &balances,
+            &miners,
+            &pending_shares,
+            uploaded_shares,
+        );
 
         assert_eq!(
             serde_json::to_value(&balances).unwrap(),
             json!({"alice": 0.625, "bob": 3.0, "tiny": f32::EPSILON / 2.0})
         );
         assert_eq!(pending_shares.load(Relaxed), 3);
+        let rewards = |miners: &DashMap<ConnId, MinerStatSlim>| {
+            let mut rewards: Vec<_> = miners.iter().map(|e| (e.key().0, e.reward)).collect();
+            rewards.sort_by_key(|(id, _)| *id);
+            rewards
+        };
+        assert_eq!(rewards(&miners), [(0, 0.5), (1, 0.0), (3, 3.0)]);
 
         // The retained work is acknowledged exactly once by the next successful sync.
         let next = RewardSnapshot::capture(&balances);
-        acknowledge_uploaded_work(&next, &balances, &pending_shares, 3);
+        let next_miner_rewards = RefCell::new(Vec::new());
+        let workers = stats::StatsWithContext {
+            uploaded_rewards: &next_miner_rewards,
+            ..workers
+        };
+        serde_json::to_vec(&workers).unwrap();
+        acknowledge_uploaded_work(
+            &next,
+            &next_miner_rewards.borrow(),
+            &balances,
+            &miners,
+            &pending_shares,
+            3,
+        );
         assert!(balances.is_empty());
         assert_eq!(pending_shares.load(Relaxed), 0);
+        assert_eq!(rewards(&miners), [(0, 0.0), (1, 0.0)]);
     }
 }

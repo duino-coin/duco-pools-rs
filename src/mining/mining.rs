@@ -118,6 +118,7 @@ struct Session {
     avg_share_time: f32,
     diff: u32,
     is_first_share: bool,
+    stats_published: bool, // MINER_STATS has this connection's entry
 }
 
 // what an answer earned, `commit` applies it once the feedback was sent
@@ -155,6 +156,7 @@ impl Session {
             avg_share_time: 0f32,
             diff: 1,
             is_first_share: true,
+            stats_published: false,
         }
     }
 
@@ -438,11 +440,12 @@ impl Session {
 
             GLOBAL_SHARES_INCREASE.fetch_add(1u64, std::sync::atomic::Ordering::Relaxed);
         }
-        if stat.accepted_shares > 0
+        let stats_due = stat.accepted_shares > 0
             && stat
                 .accepted_shares
-                .is_multiple_of(config.update_miners_stats_every as u64)
-        {
+                .is_multiple_of(config.update_miners_stats_every as u64);
+        // the first accepted share publishes the entry too, so its rw never sits on blank fields
+        if stats_due || (judged.share_accepted && !self.stats_published) {
             // judge scanned it too, but its fields aren't kept while the feedback is written
             let mut data: [&str; 8] = [""; 8];
             let data_len = scan_fields(answer, &mut data);
@@ -492,11 +495,19 @@ impl Session {
 
                 e.hashrate = judged.published_hashrate;
                 e.difficulty = self.diff;
-                e.reward = judged.reward;
+                e.reward += judged.reward;
                 e.timestamp = judged.answer_received as u32; // u32 lasts until 2106
             }
+            self.stats_published = true;
 
-            LAST_BLOCK_HASH.store(&self.hex_buf);
+            if stats_due {
+                LAST_BLOCK_HASH.store(&self.hex_buf);
+            }
+        } else if judged.share_accepted {
+            // published by an earlier share; rw sums every reward since the last accepted sync
+            if let Some(mut e) = MINER_STATS.get_mut(&id) {
+                e.reward += judged.reward;
+            }
         }
 
         // after the reward and stats, so both use the difficulty of the job that was just solved

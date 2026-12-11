@@ -2,8 +2,9 @@ use crate::data::data::ConnId;
 use crate::mining::id_allocator::WorkerSlot;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
-// Live per-connection state. The display-only fields (sft, id, wd, h, d, rw) aren't kept
+// Live per-connection state. The display-only fields (sft, id, wd, h, d) and rw aren't kept
 // here, they are written straight into the published MinerStatSlim (see mining::Session::commit)
 // #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 #[derive(Debug, Default, Clone)]
@@ -78,17 +79,21 @@ pub struct MinerStatSlim {
     pub iot_reading: CompactString,
     #[serde(rename = "pg")]
     pub ping: f32,
+    // pending, everything since the last accepted sync; for revoking it on an invalid key;
+    // a share can show up here one sync after it was in the rewards, never before (see sync::sync)
     #[serde(rename = "rw")]
     pub reward: f32,
     pub ip: CompactString, // still annoying..
     #[serde(rename = "c")]
     pub amount_of_workers: f32, // it's actually the id for the current worker (read: nth worker)
+    #[serde(skip)]
+    pub disconnected: bool, // kept after the close until its pending reward was synced
 }
 
 impl MinerStatSlim {
     // Copies the fields taken from the live state, reusing the existing string buffers;
-    // the display-only fields (software, id, timestamp, wallet_id, hashrate, difficulty, reward)
-    // are left as they are, the caller writes them (mining::Session::commit)
+    // the display-only fields (software, id, timestamp, wallet_id, hashrate, difficulty) and the
+    // pending reward are left as they are, the caller writes them (mining::Session::commit)
     pub fn update_from(&mut self, miner_stat: &MinerStat) {
         fn set(dst: &mut CompactString, src: &CompactString) {
             if dst != src {
@@ -123,6 +128,8 @@ struct MinerStatSlimContext<'a> {
 pub struct StatsWithContext<'a> {
     pub stats: &'a dashmap::DashMap<ConnId, MinerStatSlim>,
     pub pool_name: &'a str,
+    // the nonzero rw values as written, read under the same guard so they match the upload
+    pub uploaded_rewards: &'a RefCell<Vec<(ConnId, f32)>>,
 }
 
 impl<'a> serde::Serialize for StatsWithContext<'a> {
@@ -134,6 +141,11 @@ impl<'a> serde::Serialize for StatsWithContext<'a> {
         // not collect_map, the context borrows from the entry guard
         let mut map = serializer.serialize_map(None)?;
         for entry in self.stats.iter() {
+            if entry.reward != 0.0 {
+                self.uploaded_rewards
+                    .borrow_mut()
+                    .push((*entry.key(), entry.reward));
+            }
             let ctx = MinerStatSlimContext {
                 stat: entry.value(),
                 algorithm: "DUCO-S1",
