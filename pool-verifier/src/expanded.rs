@@ -162,7 +162,12 @@ pub fn options(case: &Case, o: &mut Options) {
     ) {
         o.blocks = true;
     }
-    if case.name == "shutdown-held-upload" {
+    // partial-disconnect and reward-formula-mining: a closed connection's pending reward is only
+    // dropped by an accepted sync
+    if matches!(
+        case.name,
+        "shutdown-held-upload" | "partial-disconnect" | "reward-formula-mining"
+    ) {
         o.sync_secs = 1;
     }
 }
@@ -314,6 +319,53 @@ fn near(actual: f64, expected: f64, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The closed connection of `user` keeps its stats entry while its rw is pending; rw equals the
+/// pending balance, an accepted sync uploads it and only then is the entry removed
+async fn pending_until_sync(h: &Harness, user: &str) -> Result<()> {
+    let s = h
+        .wait_state(
+            "connection closed, entry kept for its pending reward",
+            |s| {
+                s["connections"] == 0
+                    && s["workers"].as_object().is_some_and(|m| m.is_empty())
+                    && s["miner_stats"]
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.values().all(|e| e["u"] == user))
+            },
+        )
+        .await?;
+    // compared as f32; /data writes them widened to f64, the upload in their short f32 form
+    let as_f32 = |v: &Value| v.as_f64().map(|v| v as f32);
+    let entry = s["miner_stats"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let rw = as_f32(&entry["rw"]);
+    anyhow::ensure!(
+        rw.is_some_and(|rw| rw > 0.0) && rw == as_f32(&s["balances"][user]),
+        "rw of the closed entry must equal the pending balance: {s}"
+    );
+    let start = h.mock.uploads().len();
+    h.mock.status(200);
+    let synced = h
+        .upload_after(start, |u| {
+            u.completed
+                && u.status == 200
+                && u.parts.get("workers").is_some_and(|p| {
+                    p.json.as_object().is_some_and(|m| {
+                        m.values().any(|e| e["u"] == user && as_f32(&e["rw"]) == rw)
+                    })
+                })
+        })
+        .await;
+    // rejected again, so the work of a later miner stays pending
+    h.mock.status(503);
+    synced?;
+    h.empty().await
+}
+
 /// Waits for the mining observation of `user` with exactly these counters and
 /// returns it. Observations are recorded at the end of each share iteration,
 /// so this is a stable point to compare counters and rewards.
@@ -440,7 +492,6 @@ async fn partial_batch(h: &mut Harness, shutdown: bool) -> Result<()> {
         );
     } else {
         m.close().await?;
-        h.empty().await?;
         let s = h.state().await?;
         anyhow::ensure!(
             s["verify"]["shares_total"] == 3
@@ -449,6 +500,7 @@ async fn partial_batch(h: &mut Harness, shutdown: bool) -> Result<()> {
             "Disconnected partial batch lost: {}",
             s["verify"]
         );
+        pending_until_sync(h, "alice").await?;
     }
     Ok(())
 }
@@ -517,7 +569,7 @@ async fn reward_formula_mining(h: &Harness) -> Result<()> {
             "reward ledger",
         )?;
         m.close().await?;
-        h.empty().await?;
+        pending_until_sync(h, &user).await?;
     }
     Ok(())
 }
