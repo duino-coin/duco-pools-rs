@@ -10,6 +10,8 @@ env:
 jobs:
   build:
     name: Build - ${{ matrix.platform.os-name }}
+    permissions:
+      contents: read
     strategy:
       matrix:
         platform:
